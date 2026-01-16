@@ -246,6 +246,117 @@ public protocol InferenceProvider: Sendable {
         tools: [ToolDefinition],
         options: InferenceOptions
     ) async throws -> InferenceResponse
+
+    /// Streams a response with potential tool calls.
+    ///
+    /// This method enables true streaming for both text content and tool calls.
+    /// The stream emits events as they arrive from the LLM, allowing real-time
+    /// display of content while also detecting and accumulating tool call information.
+    ///
+    /// - Parameters:
+    ///   - prompt: The input prompt.
+    ///   - tools: Available tool definitions.
+    ///   - options: Generation options.
+    /// - Returns: An async stream of streaming response events.
+    func streamWithToolCalls(
+        prompt: String,
+        tools: [ToolDefinition],
+        options: InferenceOptions
+    ) -> AsyncThrowingStream<StreamingResponseEvent, Error>
+}
+
+// MARK: - StreamingResponseEvent
+
+/// Events emitted during streaming inference with tool call support.
+///
+/// This enum represents the different types of events that can occur during
+/// a streaming response from an LLM that supports tool calling.
+public enum StreamingResponseEvent: Sendable, Equatable {
+    /// A chunk of text content from the assistant's response.
+    case contentDelta(String)
+
+    /// A tool call has started. Contains the tool call ID and function name.
+    case toolCallStarted(id: String, name: String)
+
+    /// A chunk of tool call arguments (JSON string fragment).
+    case toolCallArgumentsDelta(index: Int, delta: String)
+
+    /// The stream has finished.
+    /// - Parameter finishReason: The reason for finishing (e.g., "stop", "tool_calls")
+    /// - Parameter toolCalls: Accumulated tool calls if any
+    case finished(finishReason: String?, toolCalls: [StreamingToolCall])
+}
+
+// MARK: - StreamingToolCall
+
+/// Represents a completed tool call parsed from streaming response.
+public struct StreamingToolCall: Sendable, Equatable, Codable {
+    /// The unique ID of this tool call.
+    public let id: String
+
+    /// The name of the function to call.
+    public let name: String
+
+    /// The accumulated arguments as a JSON string.
+    public let arguments: String
+
+    public init(id: String, name: String, arguments: String) {
+        self.id = id
+        self.name = name
+        self.arguments = arguments
+    }
+}
+
+// MARK: - InferenceProvider Default Implementation
+
+public extension InferenceProvider {
+    /// Default implementation that falls back to non-streaming generateWithToolCalls.
+    ///
+    /// Providers should override this method to provide true streaming support.
+    func streamWithToolCalls(
+        prompt: String,
+        tools: [ToolDefinition],
+        options: InferenceOptions
+    ) -> AsyncThrowingStream<StreamingResponseEvent, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                do {
+                    let response = try await generateWithToolCalls(prompt: prompt, tools: tools, options: options)
+
+                    // Emit content if present
+                    if let content = response.content, !content.isEmpty {
+                        continuation.yield(.contentDelta(content))
+                    }
+
+                    // Convert to streaming tool calls
+                    let encoder = JSONEncoder()
+                    let streamingToolCalls = response.toolCalls.compactMap { call -> StreamingToolCall? in
+                        // Convert arguments dictionary to JSON string using Codable
+                        guard let argsData = try? encoder.encode(call.arguments),
+                              let argsString = String(data: argsData, encoding: .utf8) else {
+                            return StreamingToolCall(
+                                id: call.id ?? UUID().uuidString,
+                                name: call.name,
+                                arguments: "{}"
+                            )
+                        }
+                        return StreamingToolCall(
+                            id: call.id ?? UUID().uuidString,
+                            name: call.name,
+                            arguments: argsString
+                        )
+                    }
+
+                    // Determine finish reason
+                    let finishReason = response.hasToolCalls ? "tool_calls" : "stop"
+                    continuation.yield(.finished(finishReason: finishReason, toolCalls: streamingToolCalls))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - InferenceOptions

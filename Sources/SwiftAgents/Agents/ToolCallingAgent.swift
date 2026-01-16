@@ -481,6 +481,9 @@ public actor ToolCallingAgent: Agent {
     }
 
     /// Executes the tool calling loop with streaming output.
+    ///
+    /// This method uses `streamWithToolCalls` to provide true streaming for both
+    /// content and tool call detection in a single API call.
     private func executeStreamingToolCallingLoop(
         input: String,
         sessionHistory: [MemoryMessage] = [],
@@ -515,42 +518,169 @@ public actor ToolCallingAgent: Agent {
                 return output
             }
 
-            // Generate response with tool calls (non-streaming for tool decision)
-            let response = try await generateWithTools(
+            // Use streaming with tool calls for true streaming
+            let streamResult = try await streamWithToolCallsAndProcess(
                 prompt: prompt,
                 tools: toolDefinitions,
                 systemPrompt: systemMessage,
-                hooks: hooks
+                hooks: hooks,
+                continuation: continuation
             )
 
-            if response.hasToolCalls {
-                // Process tool calls with event emission
-                try await processStreamingToolCalls(
-                    response: response,
+            if !streamResult.toolCalls.isEmpty {
+                // Process tool calls
+                try await processStreamingToolCallsFromResult(
+                    toolCalls: streamResult.toolCalls,
+                    contentSoFar: streamResult.content,
                     conversationHistory: &conversationHistory,
                     resultBuilder: resultBuilder,
                     hooks: hooks,
                     continuation: continuation
                 )
                 continuation.yield(.iterationCompleted(number: iteration))
+                // Continue loop to get final response after tool execution
             } else {
                 // No tool calls - this is the final response
-                // Stream it if we have content, otherwise use the non-streaming response
-                if let content = response.content, !content.isEmpty {
-                    // For the final answer, we could either:
-                    // 1. Use the already-generated content (faster, but not truly streaming)
-                    // 2. Re-generate with streaming (slower, but truly streaming)
-                    // We choose option 1 for efficiency, but emit it as a single chunk
-                    continuation.yield(.outputChunk(chunk: content))
-                    continuation.yield(.iterationCompleted(number: iteration))
-                    return content
-                } else {
-                    throw AgentError.generationFailed(reason: "Model returned no content or tool calls")
-                }
+                continuation.yield(.iterationCompleted(number: iteration))
+                return streamResult.content
             }
         }
 
         throw AgentError.maxIterationsExceeded(iterations: iteration)
+    }
+
+    /// Result of streaming with tool calls
+    private struct StreamWithToolCallsResult {
+        let content: String
+        let toolCalls: [StreamingToolCall]
+        let finishReason: String?
+    }
+
+    /// Streams a response with tool calls and returns the accumulated result.
+    private func streamWithToolCallsAndProcess(
+        prompt: String,
+        tools: [ToolDefinition],
+        systemPrompt: String,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> StreamWithToolCallsResult {
+        guard let provider = inferenceProvider else {
+            throw AgentError.inferenceProviderUnavailable(reason: "No inference provider configured.")
+        }
+
+        await hooks?.onLLMStart(context: nil, agent: self, systemPrompt: systemPrompt, inputMessages: [MemoryMessage.user(prompt)])
+
+        let options = InferenceOptions(
+            temperature: configuration.temperature,
+            maxTokens: configuration.maxTokens
+        )
+
+        var accumulatedContent = ""
+        var toolCalls: [StreamingToolCall] = []
+        var finishReason: String?
+
+        let stream = provider.streamWithToolCalls(prompt: prompt, tools: tools, options: options)
+
+        for try await event in stream {
+            switch event {
+            case .contentDelta(let delta):
+                accumulatedContent += delta
+                continuation.yield(.outputChunk(chunk: delta))
+
+            case .toolCallStarted(let id, let name):
+                let toolCall = ToolCall(toolName: name, arguments: [:])
+                continuation.yield(.toolCallStarted(call: toolCall))
+
+            case .toolCallArgumentsDelta:
+                // Arguments are accumulated by the provider, we just track progress
+                break
+
+            case .finished(let reason, let completedToolCalls):
+                finishReason = reason
+                toolCalls = completedToolCalls
+            }
+        }
+
+        await hooks?.onLLMEnd(context: nil, agent: self, response: accumulatedContent, usage: nil)
+
+        return StreamWithToolCallsResult(
+            content: accumulatedContent,
+            toolCalls: toolCalls,
+            finishReason: finishReason
+        )
+    }
+
+    /// Processes tool calls from streaming result.
+    private func processStreamingToolCallsFromResult(
+        toolCalls: [StreamingToolCall],
+        contentSoFar: String,
+        conversationHistory: inout [ConversationMessage],
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws {
+        // Add assistant message with content and tool call info
+        let toolCallSummary = toolCalls.map { "Calling tool: \($0.name)" }.joined(separator: ", ")
+        conversationHistory.append(.assistant(contentSoFar.isEmpty ? toolCallSummary : contentSoFar))
+
+        for streamingCall in toolCalls {
+            // Parse arguments from JSON string
+            var arguments: [String: SendableValue] = [:]
+            if let argsData = streamingCall.arguments.data(using: .utf8),
+               let argsDict = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] {
+                for (key, value) in argsDict {
+                    if let s = value as? String { arguments[key] = .string(s) }
+                    else if let i = value as? Int { arguments[key] = .int(i) }
+                    else if let d = value as? Double { arguments[key] = .double(d) }
+                    else if let b = value as? Bool { arguments[key] = .bool(b) }
+                }
+            }
+
+            let toolCall = ToolCall(toolName: streamingCall.name, arguments: arguments)
+            _ = resultBuilder.addToolCall(toolCall)
+
+            // Tool call started event was already emitted during streaming
+            // Now execute the tool
+
+            let callStartTime = ContinuousClock.now
+            do {
+                if let tool = await toolRegistry.tool(named: streamingCall.name) {
+                    await hooks?.onToolStart(context: nil, agent: self, tool: tool, arguments: arguments)
+                }
+
+                let toolOutput = try await toolRegistry.execute(
+                    toolNamed: streamingCall.name,
+                    arguments: arguments,
+                    agent: self,
+                    context: nil
+                )
+                let duration = ContinuousClock.now - callStartTime
+
+                if let tool = await toolRegistry.tool(named: streamingCall.name) {
+                    await hooks?.onToolEnd(context: nil, agent: self, tool: tool, result: toolOutput)
+                }
+
+                let result = ToolResult.success(callId: toolCall.id, output: toolOutput, duration: duration)
+                _ = resultBuilder.addToolResult(result)
+                conversationHistory.append(.toolResult(toolName: streamingCall.name, result: toolOutput.description))
+
+                continuation.yield(.toolCallCompleted(call: toolCall, result: result))
+            } catch {
+                let duration = ContinuousClock.now - callStartTime
+                let errorMessage = (error as? AgentError)?.localizedDescription ?? error.localizedDescription
+
+                let result = ToolResult.failure(callId: toolCall.id, error: errorMessage, duration: duration)
+                _ = resultBuilder.addToolResult(result)
+                conversationHistory.append(.toolResult(toolName: streamingCall.name, result: "[TOOL ERROR] Execution failed: \(errorMessage). Please try a different approach or tool."))
+
+                let agentError = AgentError.toolExecutionFailed(toolName: streamingCall.name, underlyingError: errorMessage)
+                continuation.yield(.toolCallFailed(call: toolCall, error: agentError))
+
+                if configuration.stopOnToolError {
+                    throw agentError
+                }
+            }
+        }
     }
 
     /// Streams the final response using the provider's streaming API.
