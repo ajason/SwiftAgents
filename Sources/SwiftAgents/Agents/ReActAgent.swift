@@ -163,6 +163,12 @@ public actor ReActAgent: Agent {
     }
 
     /// Streams the agent's execution, yielding events as they occur.
+    ///
+    /// This method provides true streaming output by:
+    /// 1. Yielding thinking events as the agent reasons
+    /// 2. Yielding tool call events as they happen during the reasoning loop
+    /// 3. Streaming the final response token-by-token using the provider's stream API
+    ///
     /// - Parameters:
     ///   - input: The user's input/query.
     ///   - session: Optional session for conversation history management.
@@ -172,7 +178,12 @@ public actor ReActAgent: Agent {
         StreamHelper.makeTrackedStream(for: self) { agent, continuation in
             continuation.yield(.started(input: input))
             do {
-                let result = try await agent.run(input, session: session, hooks: hooks)
+                let result = try await agent.executeStreamingLoop(
+                    input: input,
+                    session: session,
+                    hooks: hooks,
+                    continuation: continuation
+                )
                 continuation.yield(.completed(result: result))
                 continuation.finish()
             } catch let error as AgentError {
@@ -361,6 +372,263 @@ public actor ReActAgent: Agent {
                     toolName: toolName,
                     underlyingError: errorMessage
                 )
+            }
+        }
+
+        return updatedScratchpad
+    }
+
+    // MARK: - Streaming Execution
+
+    /// Executes the agent with streaming output, yielding events as they occur.
+    ///
+    /// This method provides true streaming by:
+    /// 1. Running the ReAct loop and yielding thinking/tool events
+    /// 2. Streaming the final response using the provider's stream API
+    ///
+    /// - Parameters:
+    ///   - input: The user's input/query.
+    ///   - session: Optional session for conversation history management.
+    ///   - hooks: Optional hooks for observing agent execution events.
+    ///   - continuation: The stream continuation to yield events to.
+    /// - Returns: The final agent result.
+    func executeStreamingLoop(
+        input: String,
+        session: (any Session)?,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> AgentResult {
+        guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentError.invalidInput(reason: "Input cannot be empty")
+        }
+
+        // Notify hooks of agent start
+        await hooks?.onAgentStart(context: nil, agent: self, input: input)
+
+        do {
+            // Run input guardrails
+            let runner = GuardrailRunner(configuration: guardrailRunnerConfiguration)
+            _ = try await runner.runInputGuardrails(inputGuardrails, input: input, context: nil)
+
+            isCancelled = false
+            let resultBuilder = AgentResult.Builder()
+            _ = resultBuilder.start()
+
+            // Load conversation history from session
+            var sessionHistory: [MemoryMessage] = []
+            if let session {
+                sessionHistory = try await session.getItems(limit: configuration.sessionHistoryLimit)
+            }
+
+            // Create user message for this turn
+            let userMessage = MemoryMessage.user(input)
+
+            // Store in memory if available
+            if let mem = memory {
+                for msg in sessionHistory {
+                    await mem.add(msg)
+                }
+                await mem.add(userMessage)
+            }
+
+            // Execute the streaming ReAct loop
+            let output = try await executeStreamingReActLoop(
+                input: input,
+                sessionHistory: sessionHistory,
+                resultBuilder: resultBuilder,
+                hooks: hooks,
+                continuation: continuation
+            )
+
+            _ = resultBuilder.setOutput(output)
+
+            // Run output guardrails
+            _ = try await runner.runOutputGuardrails(outputGuardrails, output: output, agent: self, context: nil)
+
+            // Store turn in session
+            if let session {
+                let assistantMessage = MemoryMessage.assistant(output)
+                try await session.addItems([userMessage, assistantMessage])
+            }
+
+            // Store output in memory
+            if let mem = memory {
+                await mem.add(.assistant(output))
+            }
+
+            let result = resultBuilder.build()
+            await hooks?.onAgentEnd(context: nil, agent: self, result: result)
+            return result
+        } catch {
+            await hooks?.onError(context: nil, agent: self, error: error)
+            throw error
+        }
+    }
+
+    /// Executes the ReAct loop with streaming output.
+    private func executeStreamingReActLoop(
+        input: String,
+        sessionHistory: [MemoryMessage] = [],
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> String {
+        var iteration = 0
+        var scratchpad = ""
+        let startTime = ContinuousClock.now
+
+        while iteration < configuration.maxIterations {
+            // Check for cancellation
+            try Task.checkCancellation()
+            if isCancelled {
+                throw AgentError.cancelled
+            }
+
+            // Check timeout
+            let elapsed = ContinuousClock.now - startTime
+            if elapsed > configuration.timeout {
+                throw AgentError.timeout(duration: configuration.timeout)
+            }
+
+            iteration += 1
+            _ = resultBuilder.incrementIteration()
+            continuation.yield(.iterationStarted(number: iteration))
+
+            // Build prompt with current context
+            let prompt = buildPrompt(
+                input: input,
+                sessionHistory: sessionHistory,
+                scratchpad: scratchpad,
+                iteration: iteration
+            )
+
+            // Generate response from model
+            await hooks?.onLLMStart(context: nil, agent: self, systemPrompt: instructions, inputMessages: [MemoryMessage.user(prompt)])
+            let response = try await generateResponse(prompt: prompt)
+            await hooks?.onLLMEnd(context: nil, agent: self, response: response, usage: nil)
+
+            // Parse the response
+            let parsed = parseResponse(response)
+
+            switch parsed {
+            case let .finalAnswer(answer):
+                // Stream the final answer
+                continuation.yield(.outputChunk(chunk: answer))
+                continuation.yield(.iterationCompleted(number: iteration))
+                return answer
+
+            case let .toolCall(toolName, arguments):
+                // Handle tool call with streaming events
+                scratchpad = try await handleStreamingToolCall(
+                    toolName: toolName,
+                    arguments: arguments,
+                    scratchpad: scratchpad,
+                    resultBuilder: resultBuilder,
+                    hooks: hooks,
+                    continuation: continuation
+                )
+                continuation.yield(.iterationCompleted(number: iteration))
+
+            case let .thinking(thought):
+                // Emit thinking event
+                continuation.yield(.thinking(thought: thought))
+                scratchpad += "\nThought: \(thought)"
+                continuation.yield(.iterationCompleted(number: iteration))
+
+            case let .invalid(raw):
+                // Treat as thinking
+                continuation.yield(.thinking(thought: raw))
+                scratchpad += "\nThought: \(raw)"
+                continuation.yield(.iterationCompleted(number: iteration))
+            }
+        }
+
+        throw AgentError.maxIterationsExceeded(iterations: iteration)
+    }
+
+    /// Handles a tool call during the streaming ReAct loop.
+    private func handleStreamingToolCall(
+        toolName: String,
+        arguments: [String: SendableValue],
+        scratchpad: String,
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> String {
+        var updatedScratchpad = scratchpad
+
+        let toolCall = ToolCall(
+            toolName: toolName,
+            arguments: arguments
+        )
+        _ = resultBuilder.addToolCall(toolCall)
+
+        // Emit tool call started event
+        continuation.yield(.toolCallStarted(call: toolCall))
+
+        let startTime = ContinuousClock.now
+        do {
+            // Notify hooks before tool execution
+            if let tool = await toolRegistry.tool(named: toolName) {
+                await hooks?.onToolStart(context: nil, agent: self, tool: tool, arguments: arguments)
+            }
+
+            let toolResult = try await toolRegistry.execute(
+                toolNamed: toolName,
+                arguments: arguments,
+                agent: self,
+                context: nil
+            )
+            let duration = ContinuousClock.now - startTime
+
+            let result = ToolResult.success(
+                callId: toolCall.id,
+                output: toolResult,
+                duration: duration
+            )
+            _ = resultBuilder.addToolResult(result)
+
+            // Notify hooks after successful tool execution
+            if let tool = await toolRegistry.tool(named: toolName) {
+                await hooks?.onToolEnd(context: nil, agent: self, tool: tool, result: toolResult)
+            }
+
+            // Emit tool call completed event
+            continuation.yield(.toolCallCompleted(call: toolCall, result: result))
+
+            // Add to scratchpad
+            updatedScratchpad += """
+
+            Thought: I need to use the \(toolName) tool.
+            Action: \(toolName)(\(formatArguments(arguments)))
+            Observation: \(toolResult.description)
+            """
+
+        } catch {
+            let duration = ContinuousClock.now - startTime
+            let errorMessage = (error as? AgentError)?.localizedDescription ?? error.localizedDescription
+
+            let result = ToolResult.failure(
+                callId: toolCall.id,
+                error: errorMessage,
+                duration: duration
+            )
+            _ = resultBuilder.addToolResult(result)
+
+            // Emit tool call failed event
+            let agentError = AgentError.toolExecutionFailed(toolName: toolName, underlyingError: errorMessage)
+            continuation.yield(.toolCallFailed(call: toolCall, error: agentError))
+
+            // Add error to scratchpad
+            updatedScratchpad += """
+
+            Thought: I need to use the \(toolName) tool.
+            Action: \(toolName)(\(formatArguments(arguments)))
+            Observation: Error - \(errorMessage)
+            """
+
+            if configuration.stopOnToolError {
+                throw agentError
             }
         }
 

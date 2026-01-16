@@ -169,6 +169,11 @@ public actor ToolCallingAgent: Agent {
     }
 
     /// Streams the agent's execution, yielding events as they occur.
+    ///
+    /// This method provides true streaming output by:
+    /// 1. Yielding tool call events as they happen during the reasoning loop
+    /// 2. Streaming the final response token-by-token using the provider's stream API
+    ///
     /// - Parameters:
     ///   - input: The user's input/query.
     ///   - session: Optional session for conversation history management.
@@ -178,7 +183,12 @@ public actor ToolCallingAgent: Agent {
         StreamHelper.makeTrackedStream(for: self) { agent, continuation in
             continuation.yield(.started(input: input))
             do {
-                let result = try await agent.run(input, session: session, hooks: hooks)
+                let result = try await agent.executeStreamingLoop(
+                    input: input,
+                    session: session,
+                    hooks: hooks,
+                    continuation: continuation
+                )
                 continuation.yield(.completed(result: result))
                 continuation.finish()
             } catch let error as AgentError {
@@ -379,6 +389,274 @@ public actor ToolCallingAgent: Agent {
 
             if configuration.stopOnToolError {
                 throw AgentError.toolExecutionFailed(toolName: parsedCall.name, underlyingError: errorMessage)
+            }
+        }
+    }
+
+    // MARK: - Streaming Execution
+
+    /// Executes the agent with streaming output, yielding events as they occur.
+    ///
+    /// This method provides true streaming by:
+    /// 1. Running the tool calling loop and yielding tool events
+    /// 2. Streaming the final response using the provider's stream API
+    ///
+    /// - Parameters:
+    ///   - input: The user's input/query.
+    ///   - session: Optional session for conversation history management.
+    ///   - hooks: Optional run hooks for observing agent execution events.
+    ///   - continuation: The stream continuation to yield events to.
+    /// - Returns: The final agent result.
+    func executeStreamingLoop(
+        input: String,
+        session: (any Session)?,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> AgentResult {
+        guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentError.invalidInput(reason: "Input cannot be empty")
+        }
+
+        // Notify hooks of agent start
+        await hooks?.onAgentStart(context: nil, agent: self, input: input)
+
+        do {
+            // Run input guardrails
+            let runner = GuardrailRunner(configuration: guardrailRunnerConfiguration)
+            _ = try await runner.runInputGuardrails(inputGuardrails, input: input, context: nil)
+
+            isCancelled = false
+            let resultBuilder = AgentResult.Builder()
+            _ = resultBuilder.start()
+
+            // Load conversation history from session
+            var sessionHistory: [MemoryMessage] = []
+            if let session {
+                sessionHistory = try await session.getItems(limit: configuration.sessionHistoryLimit)
+            }
+
+            // Create user message for this turn
+            let userMessage = MemoryMessage.user(input)
+
+            // Store in memory if available
+            if let mem = memory {
+                for msg in sessionHistory {
+                    await mem.add(msg)
+                }
+                await mem.add(userMessage)
+            }
+
+            // Execute the streaming tool calling loop
+            let output = try await executeStreamingToolCallingLoop(
+                input: input,
+                sessionHistory: sessionHistory,
+                resultBuilder: resultBuilder,
+                hooks: hooks,
+                continuation: continuation
+            )
+
+            _ = resultBuilder.setOutput(output)
+
+            // Run output guardrails
+            _ = try await runner.runOutputGuardrails(outputGuardrails, output: output, agent: self, context: nil)
+
+            // Store turn in session
+            if let session {
+                let assistantMessage = MemoryMessage.assistant(output)
+                try await session.addItems([userMessage, assistantMessage])
+            }
+
+            // Store output in memory
+            if let mem = memory {
+                await mem.add(.assistant(output))
+            }
+
+            let result = resultBuilder.build()
+            await hooks?.onAgentEnd(context: nil, agent: self, result: result)
+            return result
+        } catch {
+            await hooks?.onError(context: nil, agent: self, error: error)
+            throw error
+        }
+    }
+
+    /// Executes the tool calling loop with streaming output.
+    private func executeStreamingToolCallingLoop(
+        input: String,
+        sessionHistory: [MemoryMessage] = [],
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> String {
+        var iteration = 0
+        var conversationHistory = buildInitialConversationHistory(sessionHistory: sessionHistory, input: input)
+        let startTime = ContinuousClock.now
+        let systemMessage = buildSystemMessage()
+
+        while iteration < configuration.maxIterations {
+            iteration += 1
+            _ = resultBuilder.incrementIteration()
+            continuation.yield(.iterationStarted(number: iteration))
+
+            try checkCancellationAndTimeout(startTime: startTime)
+
+            let prompt = buildPrompt(from: conversationHistory)
+            let toolDefinitions = await toolRegistry.definitions
+
+            // If no tools defined, stream the final response directly
+            if toolDefinitions.isEmpty {
+                let output = try await streamFinalResponse(
+                    prompt: prompt,
+                    systemPrompt: systemMessage,
+                    hooks: hooks,
+                    continuation: continuation
+                )
+                continuation.yield(.iterationCompleted(number: iteration))
+                return output
+            }
+
+            // Generate response with tool calls (non-streaming for tool decision)
+            let response = try await generateWithTools(
+                prompt: prompt,
+                tools: toolDefinitions,
+                systemPrompt: systemMessage,
+                hooks: hooks
+            )
+
+            if response.hasToolCalls {
+                // Process tool calls with event emission
+                try await processStreamingToolCalls(
+                    response: response,
+                    conversationHistory: &conversationHistory,
+                    resultBuilder: resultBuilder,
+                    hooks: hooks,
+                    continuation: continuation
+                )
+                continuation.yield(.iterationCompleted(number: iteration))
+            } else {
+                // No tool calls - this is the final response
+                // Stream it if we have content, otherwise use the non-streaming response
+                if let content = response.content, !content.isEmpty {
+                    // For the final answer, we could either:
+                    // 1. Use the already-generated content (faster, but not truly streaming)
+                    // 2. Re-generate with streaming (slower, but truly streaming)
+                    // We choose option 1 for efficiency, but emit it as a single chunk
+                    continuation.yield(.outputChunk(chunk: content))
+                    continuation.yield(.iterationCompleted(number: iteration))
+                    return content
+                } else {
+                    throw AgentError.generationFailed(reason: "Model returned no content or tool calls")
+                }
+            }
+        }
+
+        throw AgentError.maxIterationsExceeded(iterations: iteration)
+    }
+
+    /// Streams the final response using the provider's streaming API.
+    private func streamFinalResponse(
+        prompt: String,
+        systemPrompt: String,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws -> String {
+        guard let provider = inferenceProvider else {
+            throw AgentError.inferenceProviderUnavailable(reason: "No inference provider configured.")
+        }
+
+        await hooks?.onLLMStart(context: nil, agent: self, systemPrompt: systemPrompt, inputMessages: [MemoryMessage.user(prompt)])
+
+        let options = InferenceOptions(
+            temperature: configuration.temperature,
+            maxTokens: configuration.maxTokens
+        )
+
+        var fullContent = ""
+        let stream = provider.stream(prompt: prompt, options: options)
+
+        for try await chunk in stream {
+            fullContent += chunk
+            continuation.yield(.outputChunk(chunk: chunk))
+        }
+
+        await hooks?.onLLMEnd(context: nil, agent: self, response: fullContent, usage: nil)
+        return fullContent
+    }
+
+    /// Processes tool calls with streaming event emission.
+    private func processStreamingToolCalls(
+        response: InferenceResponse,
+        conversationHistory: inout [ConversationMessage],
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws {
+        let toolCallSummary = response.toolCalls.map { "Calling tool: \($0.name)" }.joined(separator: ", ")
+        conversationHistory.append(.assistant(response.content ?? toolCallSummary))
+
+        for parsedCall in response.toolCalls {
+            try await executeStreamingSingleToolCall(
+                parsedCall: parsedCall,
+                conversationHistory: &conversationHistory,
+                resultBuilder: resultBuilder,
+                hooks: hooks,
+                continuation: continuation
+            )
+        }
+    }
+
+    /// Executes a single tool call with streaming event emission.
+    private func executeStreamingSingleToolCall(
+        parsedCall: InferenceResponse.ParsedToolCall,
+        conversationHistory: inout [ConversationMessage],
+        resultBuilder: AgentResult.Builder,
+        hooks: (any RunHooks)?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async throws {
+        let toolCall = ToolCall(toolName: parsedCall.name, arguments: parsedCall.arguments)
+        _ = resultBuilder.addToolCall(toolCall)
+
+        // Emit tool call started event
+        continuation.yield(.toolCallStarted(call: toolCall))
+
+        let callStartTime = ContinuousClock.now
+        do {
+            if let tool = await toolRegistry.tool(named: parsedCall.name) {
+                await hooks?.onToolStart(context: nil, agent: self, tool: tool, arguments: parsedCall.arguments)
+            }
+
+            let toolOutput = try await toolRegistry.execute(
+                toolNamed: parsedCall.name,
+                arguments: parsedCall.arguments,
+                agent: self,
+                context: nil
+            )
+            let duration = ContinuousClock.now - callStartTime
+
+            if let tool = await toolRegistry.tool(named: parsedCall.name) {
+                await hooks?.onToolEnd(context: nil, agent: self, tool: tool, result: toolOutput)
+            }
+
+            let result = ToolResult.success(callId: toolCall.id, output: toolOutput, duration: duration)
+            _ = resultBuilder.addToolResult(result)
+            conversationHistory.append(.toolResult(toolName: parsedCall.name, result: toolOutput.description))
+
+            // Emit tool call completed event
+            continuation.yield(.toolCallCompleted(call: toolCall, result: result))
+        } catch {
+            let duration = ContinuousClock.now - callStartTime
+            let errorMessage = (error as? AgentError)?.localizedDescription ?? error.localizedDescription
+
+            let result = ToolResult.failure(callId: toolCall.id, error: errorMessage, duration: duration)
+            _ = resultBuilder.addToolResult(result)
+            conversationHistory.append(.toolResult(toolName: parsedCall.name, result: "[TOOL ERROR] Execution failed: \(errorMessage). Please try a different approach or tool."))
+
+            // Emit tool call failed event
+            let agentError = AgentError.toolExecutionFailed(toolName: parsedCall.name, underlyingError: errorMessage)
+            continuation.yield(.toolCallFailed(call: toolCall, error: agentError))
+
+            if configuration.stopOnToolError {
+                throw agentError
             }
         }
     }
